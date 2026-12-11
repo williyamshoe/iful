@@ -44,11 +44,16 @@ class SimulationMockImageSet(ImageSet):
         File path to `.npy` file containing the PSF kernel array.
     line_types : None, str, or list of str, optional
         "emission" or "absorption" per line in `restwave_peaks`. Default None (all emission).
+    line_profiles : None, str, or list of str, optional
+        Line shape per line in `restwave_peaks` ("GAUSSIAN", "LORENTZIAN", "VOIGT",
+        "GAUSS_HERMITE", "SKEW_GAUSSIAN"). Default None (all Gaussian). Shape parameters
+        follow the line ratios in `init_spec_fit`.
     """
 
-    def __init__(self, size, pixscale_arcsec, zs, wavelengths_full, psf_path, line_types=None):
+    def __init__(self, size, pixscale_arcsec, zs, wavelengths_full, psf_path, line_types=None, line_profiles=None):
         self.zs = zs
         self.line_types = line_types
+        self.line_profiles = line_profiles
         self.size = size
         self.pixscale = pixscale_arcsec / 3600.0  # Pixel scale converted to degrees/pixel
         
@@ -96,7 +101,8 @@ class SimulationMockImageSet(ImageSet):
         self.img_locations = np.array([])
 
 
-def create_simulation_models(imset, theta_E=0.8, source_x=0.09, source_y=0.09, iful_profiles=None):
+def create_simulation_models(imset, theta_E=0.8, source_x=0.09, source_y=0.09, iful_profiles=None,
+                             free_line_shape_params=False):
     """
     Initializes and configures the FlatModel and IFULModel instances for the simulation.
 
@@ -112,6 +118,9 @@ def create_simulation_models(imset, theta_E=0.8, source_x=0.09, source_y=0.09, i
         Source position Dec offset in arcseconds.
     iful_profiles : list of str, optional
         Profile names for [v_los, v_disp, flux]. Defaults to ['ARCTAN', 'CONSTANT_FITTED_BH', 'SERSIC'].
+    free_line_shape_params : bool, default=False
+        Passed to `IFULModel`: if True, the global line-shape parameters (e.g. VOIGT `gamma`)
+        are free parameters placed after the velocity dispersion parameters.
 
     Returns
     -------
@@ -190,7 +199,8 @@ def create_simulation_models(imset, theta_E=0.8, source_x=0.09, source_y=0.09, i
     ifulmodel = IFULModel(
         imset, fm, iful_profiles,
         sourceplane_size=100, num_bins=0, num_rsersics=1,
-        spectral_res=1000, equal_weight_voronoi=False, d_s=d_s
+        spectral_res=1000, equal_weight_voronoi=False, d_s=d_s,
+        free_line_shape_params=free_line_shape_params,
     )
 
     return fm, ifulmodel

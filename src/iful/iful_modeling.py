@@ -99,6 +99,7 @@ class IFULModel:
         equal_weight_voronoi=False,
         constant_val=0.0,
         d_s=None,
+        free_line_shape_params=False,
     ):
         """
         Initialize an IFULModel object.
@@ -125,6 +126,12 @@ class IFULModel:
             Constant offset value for kinematic profiles.
         d_s : float, optional
             Angular diameter distance to source in kpc. Calculated from redshift if None.
+        free_line_shape_params : bool, default=False
+            If True, the global line-shape parameters of non-Gaussian `imageset.line_profiles`
+            (e.g. VOIGT `gamma`, GAUSS_HERMITE `h3, h4`) are free parameters, placed after the
+            velocity dispersion parameters in the fitted parameter vector. If False they are
+            held fixed at their values in `imageset.init_spec_fit`. See `line_shape_param_names`
+            and `init_line_shape_params`.
         """
         self.imset = imageset
         self.sourceplane_size = sourceplane_size
@@ -135,6 +142,7 @@ class IFULModel:
         self.constant_val = constant_val
         self.iful_profiles = iful_profiles
         self.equal_weight_voronoi = equal_weight_voronoi
+        self.free_line_shape_params = free_line_shape_params
 
         # Angular diameter distance D_s only used if using a BH profile
         if d_s is None:
@@ -254,6 +262,7 @@ class IFULModel:
             self.len_model_numparams
             + self.v_los_numparams
             + self.v_disp_numparams
+            + self.line_shape_numparams
         )
         # If we are linearly solving for flux, they aren't free parameters in the optimizer
         if not linear_solve:
@@ -261,6 +270,30 @@ class IFULModel:
         elif self.iful_profiles[-1].startswith("SHAPELETS"):
             num_params += 1
         return num_params
+
+    @property
+    def line_shape_param_names(self):
+        """
+        list of str : Names of the global line-shape parameters (see `ImageSet.line_shape_param_names`).
+        """
+        return self.imset.line_shape_param_names
+
+    @property
+    def init_line_shape_params(self):
+        """
+        numpy.ndarray : Line-shape parameters from `imageset.init_spec_fit` (useful as initial values
+        when `free_line_shape_params` is True).
+        """
+        return self.imset.spec_fit_parts()["shape_params"]
+
+    @property
+    def line_shape_numparams(self):
+        """
+        int : Number of free line-shape parameters in the fitted vector (0 unless `free_line_shape_params`).
+        """
+        if getattr(self, "free_line_shape_params", False):
+            return self.imset.n_line_shape_params
+        return 0
 
     def get_sourceplane_img(self, flatmodel):
         """
@@ -473,20 +506,24 @@ class IFULModel:
         return res
 
 
-    def unit_line_profile(self, z_los, sigma_total):
+    def unit_line_profile(self, z_los, sigma_total, shape_params=None):
         """
         Evaluate the signed, unit-amplitude line profile for every source-plane pixel.
 
-        Each line i contributes `sign_i * ratio_i * exp(-0.5 * ((w - lambda_i (1 + z)) / sigma)^2)`,
-        where `sign_i` is +1 for emission and -1 for absorption lines (`ImageSet.line_types`),
-        so the flux profile multiplying this template is a positive line strength / depth.
+        Each line i contributes `sign_i * ratio_i * shape_i(w - lambda_i (1 + z); sigma, shape_params)`,
+        where `sign_i` is +1 for emission and -1 for absorption lines (`ImageSet.line_types`) and
+        `shape_i` is the peak-normalized line shape from `ImageSet.line_profiles` (Gaussian by
+        default; see `iful.util.line_shape`), so the flux profile multiplying this template is a
+        positive line strength / depth.
 
         Parameters
         ----------
         z_los : numpy.ndarray
             Redshift per pixel, shape (N_pix,).
         sigma_total : numpy.ndarray
-            Total (intrinsic + instrumental) line width in Angstroms per pixel, shape (N_pix,).
+            Total (intrinsic + instrumental) Gaussian line width in Angstroms per pixel, shape (N_pix,).
+        shape_params : array-like, optional
+            Global line-shape parameters. Defaults to the values in `imageset.init_spec_fit`.
 
         Returns
         -------
@@ -494,20 +531,19 @@ class IFULModel:
             Line profile array of shape (N_pix, N_wave); rows with invalid z or sigma are zero.
         """
         w = self.imset.wavelength
+        parts = self.imset.spec_fit_parts()
+        if shape_params is None:
+            shape_params = parts["shape_params"]
         rp = np.array(self.imset.restwave_peaks)
-        ratios = np.array([1] + list(self.imset.init_spec_fit[3 : 3 + len(rp) - 1]))
-        weights = ratios * self.imset.line_signs
+        weights = parts["ratios"] * self.imset.line_signs
 
-        z_grid = z_los[:, np.newaxis, np.newaxis]
-        sig_grid = sigma_total[:, np.newaxis, np.newaxis]
-        w_grid = w[np.newaxis, :, np.newaxis]
-        rp_grid = rp[np.newaxis, np.newaxis, :]
-        weight_grid = weights[np.newaxis, np.newaxis, :]
-
-        mu = rp_grid * (1.0 + z_grid)
-        sig_grid_safe = np.where(sig_grid <= 0, 1.0, sig_grid)
-        diff_sig = (w_grid - mu) / sig_grid_safe
-        profile = np.sum(weight_grid * np.exp(-0.5 * diff_sig**2), axis=2)
+        sig_safe = np.where(np.isnan(sigma_total) | (sigma_total <= 0), 1.0, sigma_total)
+        z_safe = np.where(np.isnan(z_los), 0.0, z_los)
+        centers = rp[np.newaxis, np.newaxis, :] * (1.0 + z_safe[:, np.newaxis, np.newaxis])
+        profile = line_template(
+            w[np.newaxis, :], centers, weights, sig_safe[:, np.newaxis],
+            self.imset.line_profile_list, shape_params,
+        )
 
         nan_mask = np.isnan(z_los) | np.isnan(sigma_total) | (sigma_total <= 0)
         profile[nan_mask] = 0.0
@@ -537,24 +573,30 @@ class IFULModel:
         """
         assert self.get_num_free_params(linear_solve=linear_solve) == len(all_fitted_params)
 
-        lens_model_params = all_fitted_params[: self.len_model_numparams]
-        v_los_params = all_fitted_params[
-            self.len_model_numparams : self.len_model_numparams + self.v_los_numparams
-        ]
-        
-        # If linear_solve is True, v_disp is the end of the array. 
-        # flx_params are omitted because we will solve for them analytically.
+        # Layout: [lens, v_los, v_disp, (free line-shape params), flux]
+        i_vlos = self.len_model_numparams
+        i_vdisp = i_vlos + self.v_los_numparams
+        i_shape = i_vdisp + self.v_disp_numparams
+        i_flx = i_shape + self.line_shape_numparams
+
+        lens_model_params = all_fitted_params[:i_vlos]
+        v_los_params = all_fitted_params[i_vlos:i_vdisp]
+        v_disp_params = all_fitted_params[i_vdisp:i_shape]
+        if self.line_shape_numparams > 0:
+            line_shape_params = np.asarray(all_fitted_params[i_shape:i_flx], dtype=float)
+        else:
+            line_shape_params = None  # fixed at imageset.init_spec_fit
+
+        # If linear_solve is True, flx_params are omitted because we solve for them analytically
+        # (SHAPELETS keeps its leading scale parameter as the last entry).
         if linear_solve and not self.iful_profiles[-1].startswith("SHAPELETS"):
-            v_disp_params = all_fitted_params[self.len_model_numparams + self.v_los_numparams :]
             flx_params_base = []
             num_linparam = self.flx_numparams
         elif linear_solve and self.iful_profiles[-1].startswith("SHAPELETS"):
-            v_disp_params = all_fitted_params[self.len_model_numparams + self.v_los_numparams : -1]
-            flx_params_base = list(all_fitted_params[-1:])
+            flx_params_base = list(all_fitted_params[i_flx:])
             num_linparam = self.flx_numparams - 1
         else:
-            v_disp_params = all_fitted_params[-1 * (self.flx_numparams + self.v_disp_numparams) : -1 * self.flx_numparams]
-            flx_params_base = list(all_fitted_params[-1 * self.flx_numparams :])
+            flx_params_base = list(all_fitted_params[i_flx:])
             num_linparam = 0
             flx_params = np.array(flx_params_base)
 
@@ -599,7 +641,7 @@ class IFULModel:
         # LINEAR INVERSION BLOCK
         # ==========================================
         if linear_solve:
-            unit_source_light = self.unit_line_profile(z_los, sigma_total)
+            unit_source_light = self.unit_line_profile(z_los, sigma_total, line_shape_params)
 
             mask_bool = self.datacube_mask.astype(bool)
             valid_pixels = mask_bool # Keeping your custom masking rule
@@ -667,7 +709,7 @@ class IFULModel:
 
         # Absorption lines enter with a negative sign, so flxs is a positive line depth
         source_light = np.nan_to_num(
-            self.unit_line_profile(z_los, sigma_total) * flxs[:, np.newaxis], nan=0.0
+            self.unit_line_profile(z_los, sigma_total, line_shape_params) * flxs[:, np.newaxis], nan=0.0
         )
 
         model_datacube = []
@@ -931,9 +973,8 @@ class IFULModel:
         v_los_params = all_fitted_params[
             self.len_model_numparams : self.len_model_numparams + self.v_los_numparams
         ]
-        v_disp_params = all_fitted_params[
-            -1 * (self.flx_numparams + self.v_disp_numparams) : -1 * self.flx_numparams
-        ]
+        i_vdisp = self.len_model_numparams + self.v_los_numparams
+        v_disp_params = all_fitted_params[i_vdisp : i_vdisp + self.v_disp_numparams]
         flx_params = all_fitted_params[-1 * self.flx_numparams :]
 
         kwargs_lenstronomy = self.init_fitting_seq.param_class.args2kwargs(
