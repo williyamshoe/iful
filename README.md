@@ -26,6 +26,7 @@ By leveraging dynamical markers within lensed arcs as additional kinematic const
 
 - **Joint Lensing & Kinematics Modeling**: Simultaneously model 2D image-plane lensing light/mass distributions and 3D IFU datacube velocity and dispersion fields.
 - **Emission & Absorption Lines**: Model source emission lines, absorption lines, or a mix of both from the continuum-subtracted datacube, with a per-line `line_types` setting.
+- **Non-Gaussian Line Profiles**: Gaussian, Lorentzian, Voigt, Gauss-Hermite ($h_3$, $h_4$), or skew-Gaussian line shapes per line, with global shape parameters either fixed from the aperture fit or free in the 3D fit.
 - **Flexible Kinematic Profiles**: Support for standard kinematic models including Arctan velocity curves, Tanh profiles, multi-parameter profiles, central supermassive black hole (BH) influence, and custom dispersion profiles.
 - **Datacube Processing (`ImageSet`)**: Built-in continuum subtraction, outlier rejection (IQR), custom aperture masking, white-light image collapse, and noise estimation.
 - **Fast Linear Inversion**: Accelerated linear solver for source plane flux maps to reduce MCMC/optimization overhead.
@@ -177,10 +178,41 @@ imset = SimulationMockImageSet(..., line_types="absorption")
 Absorption lines are modeled as troughs in the continuum-subtracted datacube, so the lens-light continuum is still removed. Each absorption line enters the spectral template with a negative sign. As a result, `amp_0`, the line ratios in `init_spec_fit`, and the source-plane flux profile are all **positive line depths** (absorbed flux), and the linear (NNLS) flux solve works unchanged. When all lines are absorption lines, the white-light image used for 2D lens modeling and outlier masking is sign-flipped so that the absorbed flux is positive.
 
 Current assumptions and limitations:
-- Line profiles are Gaussian, so saturated absorption lines are not modeled exactly.
+- Lines are additive troughs, not `continuum * exp(-tau)`, so saturated absorption lines are not modeled exactly (a Voigt profile captures damping wings, but not saturation).
 - The lens galaxy should have no spectral features at the modeled wavelengths.
 - When emission and absorption lines are mixed, they share a single flux profile and kinematic field.
 - The noise model does not include Poisson noise from the subtracted source continuum.
+
+## Line Profiles
+
+By default every line is a Gaussian whose width is set by the velocity dispersion and the instrumental resolution, $\sigma = \sqrt{\sigma_v^2 + \sigma_{\rm inst}^2}$. Set `line_profiles` to use another shape, either one string for all lines or one entry per line (in the same way as `line_types`):
+
+| Profile | Shape parameters | Description |
+|---|---|---|
+| `"GAUSSIAN"` (default) | none | $\exp(-\Delta\lambda^2 / 2\sigma^2)$ |
+| `"LORENTZIAN"` | none | Lorentzian with the same FWHM as the Gaussian of width $\sigma$ |
+| `"VOIGT"` | `gamma` | Gaussian ($\sigma$) convolved with a Lorentzian of HWHM `gamma` (observed-frame Å, like `sigma_ang`) |
+| `"GAUSS_HERMITE"` | `h3`, `h4` | Gauss-Hermite series (skewness $h_3$, kurtosis $h_4$) |
+| `"SKEW_GAUSSIAN"` | `alpha` | Skew-normal with scale $\sigma$ and shape `alpha` |
+
+Every shape is peak-normalized, so `amp_0`, the line ratios and the source flux profile mean the same thing for every profile. Shape parameters are global (not spatially resolved): there is one shared set per distinct profile, in order of first appearance. They come right after the line ratios in `init_spec_params` / `init_spec_fit`:
+
+```python
+# [OIII] doublet with Voigt lines: [z, sigma_ang, amp_0, ratio_5007, gamma]
+imset.get_initial_spec_fit(
+    [4959.0, 5007.0], [zs, 20.0, 1.0, 3.0, 2.0], line_profiles="VOIGT"
+)
+imset.line_shape_param_names   # ['VOIGT_gamma']
+
+# Fixed (default): gamma is held at its value in imset.init_spec_fit
+ifulmodel = IFULModel(imset, fm, iful_profiles, ...)
+
+# Free: gamma is fit, placed after the velocity dispersion parameters
+ifulmodel = IFULModel(imset, fm, iful_profiles, ..., free_line_shape_params=True)
+params = [*lens_params, *v_los_params, *v_disp_params, *ifulmodel.init_line_shape_params, *flux_params]
+```
+
+Mixed profiles are allowed, e.g. `line_profiles=["VOIGT", "GAUSSIAN", "GAUSS_HERMITE"]` adds `[gamma, h3, h4]` after the ratios. `SimulationMockImageSet(..., line_profiles=...)` and `create_simulation_models(..., free_line_shape_params=...)` take the same options. Note that the instrumental resolution is added to $\sigma$ in quadrature, which is exact for the Gaussian and Voigt profiles and approximate for the others. For the asymmetric profiles (`GAUSS_HERMITE` with $h_3 \neq 0$ and `SKEW_GAUSSIAN`), $z$ sets the line location, not the peak.
 
 For comprehensive tutorials, check out the notebooks in the [`examples/`](https://github.com/williyamshoe/iful/tree/main/examples) directory. In particular, see the `s4c_` series of notebooks for a tutorial on simulating and fitting to real data.
 

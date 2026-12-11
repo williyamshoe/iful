@@ -58,7 +58,8 @@ class ImageSet:
         Rest-frame emission line peak wavelengths (Angstroms).
     """
 
-    def __init__(self, datacube, wavelengths, zs, pixscale, gap, spectra_background, var_datacube=None, line_types=None):
+    def __init__(self, datacube, wavelengths, zs, pixscale, gap, spectra_background, var_datacube=None, line_types=None,
+                 line_profiles=None):
         """
         Initialize an ImageSet object and perform continuum subtraction.
 
@@ -82,6 +83,10 @@ class ImageSet:
             "emission" or "absorption" for each line in `restwave_peaks` (a single string
             applies to all lines). Default None means all lines are emission. Absorption
             lines are modeled as continuum-subtracted troughs with a positive depth profile.
+        line_profiles : None, str, or list of str, optional
+            Line shape for each line in `restwave_peaks` (a single string applies to all
+            lines): "GAUSSIAN" (default), "LORENTZIAN", "VOIGT", "GAUSS_HERMITE" or
+            "SKEW_GAUSSIAN". See `iful.util.line_shape`.
         """
         self.zs = zs
         self.size = datacube.shape[0]
@@ -89,6 +94,7 @@ class ImageSet:
         # self.wavelength_interval = wavelengths[1] - wavelengths[0]
         self.var_datacube = None
         self.line_types = line_types
+        self.line_profiles = line_profiles
         self.continuum_subtraction(datacube, wavelengths, gap, spectra_background, var_datacube)
         self.aux_info = {}
 
@@ -138,6 +144,87 @@ class ImageSet:
         """
         self.line_types = line_types
         self.datacube_whitelight = self.collapse_whitelight()
+
+    @property
+    def line_profile_list(self):
+        """
+        list of str : Validated, upper-case line profile per line in `restwave_peaks`.
+        """
+        return line_profiles_to_list(getattr(self, "line_profiles", None), len(self.restwave_peaks))
+
+    @property
+    def line_shape_param_names(self):
+        """
+        list of str : Names of the global line-shape parameters, e.g. `["VOIGT_gamma"]`.
+
+        These follow the line ratios in `init_spec_fit` (and in `init_spec_params`), one shared
+        set per distinct profile in order of first appearance. VOIGT `gamma` is in observed-frame
+        Angstroms, like `sigma_ang`; GAUSS_HERMITE `h3`, `h4` and SKEW_GAUSSIAN `alpha` are
+        dimensionless.
+        """
+        return [
+            f"{p}_{name}" for p, names in line_shape_param_layout(self.line_profile_list) for name in names
+        ]
+
+    @property
+    def n_line_shape_params(self):
+        """
+        int : Number of global line-shape parameters for the current `line_profiles`.
+        """
+        return len(self.line_shape_param_names)
+
+    def set_line_profiles(self, line_profiles):
+        """
+        Set the line shape(s) used for the spectral template.
+
+        Parameters
+        ----------
+        line_profiles : None, str, or list of str
+            Profile per line (or a single string for all lines); see `iful.util.LINE_PROFILES`.
+        """
+        self.line_profiles = line_profiles
+
+    def spec_fit_parts(self, params=None, slope=False):
+        """
+        Split a spectral-template parameter vector into its components.
+
+        The layout is `[z, sigma_ang, amp_0, ratio_1, ..., ratio_{N-1}, shape_params..., (m, b)]`.
+
+        Parameters
+        ----------
+        params : array-like, optional
+            Parameter vector. Defaults to `self.init_spec_fit`.
+        slope : bool, default=False
+            Whether the trailing `(m, b)` slope parameters are present. When False, any
+            entries after the shape parameters are ignored.
+
+        Returns
+        -------
+        dict
+            Keys `z`, `sigma`, `amp`, `ratios` (length N, first entry 1), `shape_params`, `m`, `b`.
+        """
+        if params is None:
+            params = self.init_spec_fit
+        params = np.asarray(params, dtype=float)
+        n_lines = len(self.restwave_peaks)
+        n_shape = self.n_line_shape_params
+        n_min = 3 + (n_lines - 1) + n_shape + (2 if slope else 0)
+        if len(params) < n_min:
+            raise ValueError(
+                f"Spectral parameter vector has {len(params)} entries; expected at least {n_min} "
+                f"([z, sigma, amp_0] + {n_lines - 1} ratios + {n_shape} line-shape params "
+                f"{self.line_shape_param_names}" + (" + (m, b)" if slope else "") + ")."
+            )
+        i_shape = 3 + n_lines - 1
+        return {
+            "z": params[0],
+            "sigma": params[1],
+            "amp": params[2],
+            "ratios": np.concatenate([[1.0], params[3:i_shape]]),
+            "shape_params": params[i_shape : i_shape + n_shape],
+            "m": params[-2] if slope else 0.0,
+            "b": params[-1] if slope else 0.0,
+        }
 
     def continuum_subtraction(self, datacube, wavelengths, gap, spectra_background, var_datacube=None):
         """
@@ -370,7 +457,8 @@ class ImageSet:
         plt.show()
 
     def get_initial_spec_fit(
-        self, restwave_peaks, init_spec_params, rewrite_zs=True, adjust_slope=False, line_types=None
+        self, restwave_peaks, init_spec_params, rewrite_zs=True, adjust_slope=False, line_types=None,
+        line_profiles=None,
     ):
         """
         Fit emission/absorption line template model to extracted aperture spectrum.
@@ -380,19 +468,32 @@ class ImageSet:
         restwave_peaks : list of float
             Rest-frame peak wavelengths for the spectral lines (Angstroms).
         init_spec_params : list of float
-            Initial parameters `[z, sigma_ang, amp_0, ratio_1, ratio_2, ...]`. For absorption
-            lines `amp_0` and the ratios are positive depths; the sign comes from `line_types`.
+            Initial parameters `[z, sigma_ang, amp_0, ratio_1, ..., shape_params..., (m, b)]`. For
+            absorption lines `amp_0` and the ratios are positive depths; the sign comes from
+            `line_types`. `shape_params` are the global line-shape parameters for non-Gaussian
+            `line_profiles` (see `line_shape_param_names`); none for all-Gaussian lines.
         rewrite_zs : bool, default=True
             If True, update `self.zs` attribute with best-fit redshift.
         adjust_slope : bool, default=False
             If True, include linear slope and baseline offset parameters in template.
         line_types : None, str, or list of str, optional
             If given, overrides `self.line_types` (and recomputes the white-light image).
+        line_profiles : None, str, or list of str, optional
+            If given, overrides `self.line_profiles`.
         """
         if line_types is not None:
             self.set_line_types(line_types)
+        if line_profiles is not None:
+            self.set_line_profiles(line_profiles)
         self.restwave_peaks = restwave_peaks
         line_types_to_signs(getattr(self, "line_types", None), len(restwave_peaks))  # validate
+        n_expected = 3 + len(restwave_peaks) - 1 + self.n_line_shape_params + (2 if adjust_slope else 0)
+        if len(init_spec_params) != n_expected:
+            raise ValueError(
+                f"init_spec_params has {len(init_spec_params)} entries; expected {n_expected} "
+                f"([z, sigma, amp_0] + {len(restwave_peaks) - 1} ratios + line-shape params "
+                f"{self.line_shape_param_names}" + (" + (m, b)" if adjust_slope else "") + ")."
+            )
 
         init_spec = self.gen_2d_spec(init_spec_params, adjust_slope)
 
@@ -402,12 +503,18 @@ class ImageSet:
             )
 
         self.init_spec_fit = minimize(min_fnc, init_spec_params).x
+        # Widths enter the shapes as |value|; store them as positive numbers
+        self.init_spec_fit[1] = np.abs(self.init_spec_fit[1])
+        i_shape = 3 + len(restwave_peaks) - 1
+        for k, name in enumerate(self.line_shape_param_names):
+            if name.endswith("_gamma"):
+                self.init_spec_fit[i_shape + k] = np.abs(self.init_spec_fit[i_shape + k])
 
         plt.plot(self.wavelength, self.aperature_spec, c="blue", label="aperture data")
         plt.plot(self.wavelength, init_spec, ls="--", c="red", label="initial fit")
         plt.plot(
             self.wavelength,
-            self.gen_2d_spec(self.init_spec_fit),
+            self.gen_2d_spec(self.init_spec_fit, adjust_slope),
             c="orange",
             label="aperture fit",
         )
@@ -420,12 +527,13 @@ class ImageSet:
 
     def gen_2d_spec(self, params, slope=False, wavelength_range=None):
         """
-        Generate 1D emission line spectral model evaluated across wavelength array.
+        Generate 1D emission/absorption line spectral model evaluated across wavelength array.
 
         Parameters
         ----------
         params : list or array-like
-            Parameters formatted as `[z, sigma_ang, amp_0, ratio_1, ..., (m, b)]`.
+            Parameters formatted as `[z, sigma_ang, amp_0, ratio_1, ..., shape_params..., (m, b)]`
+            (see `spec_fit_parts`).
         slope : bool, default=False
             Whether linear baseline slope `m` and intercept `b` are included in params.
         wavelength_range : numpy.ndarray, optional
@@ -436,43 +544,16 @@ class ImageSet:
         numpy.ndarray
             Modeled flux array across `wavelength_range`.
         """
-        # params_format: z [1], sigma [1], amp_0 [1], ratios [self.restwave_peaks - 1]
-        z, sigma_ang, amp_0, ratios = params[0], params[1], params[2], params[3:]
-        if slope:
-            m = params[-2]
-            b = params[-1]
-            ratios = ratios[:-2]
-        else:
-            m = 0
-            b = 0
-
+        parts = self.spec_fit_parts(params, slope=slope)
         if wavelength_range is None:
             wavelength_range = self.wavelength
-
-        ratios_f = [1] + list(np.array(ratios))
-        signs = self.line_signs
-        return np.array(
-            [
-                np.sum(
-                    [
-                        norm_dist(
-                            amp_0 * ratio * sign,
-                            rp * (1 + z),
-                            sigma_ang, #/ (self.wavelength[1] - self.wavelength[0]),
-                            w,
-                        )
-                        for rp, ratio, sign in zip(self.restwave_peaks, ratios_f, signs)
-                    ]
-                )
-                + (w - np.mean(self.wavelength)) * m
-                + b
-                for w in wavelength_range
-            ]
-        )
+        return self._line_spectrum(
+            wavelength_range, parts["z"], parts["sigma"], parts["amp"], parts["ratios"], parts["shape_params"]
+        ) + (np.asarray(wavelength_range) - np.mean(self.wavelength)) * parts["m"] + parts["b"]
 
     def gen_2d_spec_fixratios(self, params):
         """
-        Generate spectral model fixing line flux ratios to `self.init_spec_fit`.
+        Generate spectral model fixing line flux ratios and line-shape parameters to `self.init_spec_fit`.
 
         Parameters
         ----------
@@ -484,26 +565,19 @@ class ImageSet:
         numpy.ndarray
             Modeled flux array evaluated over `self.wavelength`.
         """
-        # params_format: z [1], sigma [1], amp_0 [1], ratios [self.restwave_peaks - 1]
-        z, sigma_ang, amp_0 = params[0], params[1], params[2]
+        fixed = self.spec_fit_parts()
+        return self._line_spectrum(
+            self.wavelength, params[0], params[1], params[2], fixed["ratios"], fixed["shape_params"]
+        )
 
-        ratios_f = [1] + list(self.init_spec_fit[3:])  # list(np.array(ratios))
-        signs = self.line_signs
-        return np.array(
-            [
-                np.sum(
-                    [
-                        norm_dist(
-                            amp_0 * ratio * sign,
-                            rp * (1 + z),
-                            sigma_ang,# / (self.wavelength[1] - self.wavelength[0]),
-                            w,
-                        )
-                        for rp, ratio, sign in zip(self.restwave_peaks, ratios_f, signs)
-                    ]
-                )
-                for w in self.wavelength
-            ]
+    def _line_spectrum(self, wave, z, sigma, amp, ratios, shape_params):
+        """
+        Signed sum of line shapes `amp * sum_i sign_i * ratio_i * shape_i(w - lambda_i (1 + z))`.
+        """
+        centers = np.array(self.restwave_peaks) * (1 + z)
+        weights = amp * np.asarray(ratios) * self.line_signs
+        return line_template(
+            np.asarray(wave, dtype=float), centers, weights, sigma, self.line_profile_list, shape_params
         )
 
     def add_aux_info(self, add_aux):
